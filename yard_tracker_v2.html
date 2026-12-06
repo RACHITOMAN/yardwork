@@ -357,7 +357,9 @@ const SUPABASE_URL='https://lngzmcdyyrlxchfkwbds.supabase.co';
 const SUPABASE_ANON_KEY='eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImxuZ3ptY2R5eXJseGNoZmt3YmRzIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTA4NjU4ODEsImV4cCI6MjEwNjQ0MTg4MX0.cOFC6WKW-GnC_H2NuY3D2gmo-62UF4swrprpeyJJf04';
 const sb=window.supabase.createClient(SUPABASE_URL,SUPABASE_ANON_KEY);
 
-const STORAGE_RATE=3, OP_UNLOAD=15, OP_CROSS=20;
+const STORAGE_RATE_TIER1=3, STORAGE_RATE_TIER2=5, STORAGE_TIER_BREAK=10, OP_UNLOAD=15, OP_CROSS=20;
+// Keep STORAGE_RATE as a reference value (tier-1 rate) for any legacy references
+const STORAGE_RATE=STORAGE_RATE_TIER1;
 const AV_BG=['#E1F5EE','#EEEDFE','#E6F1FB','#FAEEDA','#FAECE7','#EAF3DE','#FBEAF0'];
 const AV_TX=['#085041','#3C3489','#0C447C','#633806','#712B13','#27500A','#72243E'];
 
@@ -376,12 +378,17 @@ function avIdx(id){const i=CLIENTS.filter(c=>!c.deleted).findIndex(c=>c.id===id)
 function initials(n){return n.split(' ').map(w=>w[0]).join('').toUpperCase().slice(0,2)}
 function filterByCl(data){return globalClientFilter?data.filter(e=>e.clientId===globalClientFilter):data}
 
+function calcStorageCost(days){
+  // Tiered: RO 3/day for first 10 days, RO 5/day from day 11 onwards
+  if(days<=STORAGE_TIER_BREAK)return days*STORAGE_RATE_TIER1;
+  return STORAGE_TIER_BREAK*STORAGE_RATE_TIER1+(days-STORAGE_TIER_BREAK)*STORAGE_RATE_TIER2;
+}
 function calcStorage(a,b){
   if(a&&b&&a===b)return{days:0,cost:0};
   const da=new Date(a+'T00:00:00');
   const db=b?new Date(b+'T00:00:00'):new Date(today()+'T00:00:00');
   const days=Math.max(1,Math.ceil((db-da)/864e5));
-  return{days,cost:days*STORAGE_RATE};
+  return{days,cost:calcStorageCost(days)};
 }
 function calcTotal(e){
   if(e.op==='cross')return{days:0,storageCost:0,opCost:OP_CROSS,total:OP_CROSS};
@@ -1874,7 +1881,7 @@ function thSort(state,col,label,opts={}){
   const active=state.col===col;
   const arrow=active?(state.dir==='asc'?'▲':'▼'):'⇅';
   const style=`cursor:pointer;user-select:none;white-space:nowrap;${opts.center?'text-align:center;':''}${active?'color:var(--primary)':'color:var(--text2)'}`;
-  return`<th style="${style}" onclick="${opts.fn||'sortAll'}('${col}')">${label} <span style="font-size:10px">${arrow}</span></th>`;
+  return`<th style="${style}" data-sortcol="${col}" onclick="${opts.fn||'sortAll'}('${col}')">${label} <span style="font-size:10px">${arrow}</span></th>`;
 }
 
 function toggleSelectAllInvoice(checked,visibleIds){
@@ -1957,15 +1964,19 @@ function applySortEntries(arr,state){
   });
 }
 
+let _sortAllRaf=null;
 function sortAll(col){
   if(allSort.col===col)allSort.dir=allSort.dir==='asc'?'desc':'asc';
   else{allSort={col,dir:'asc'};}
-  renderAllTable();
+  if(_sortAllRaf)cancelAnimationFrame(_sortAllRaf);
+  _sortAllRaf=requestAnimationFrame(()=>{renderAllTable();_sortAllRaf=null;});
 }
+let _sortYardRaf=null;
 function sortYard(col){
   if(yardSort.col===col)yardSort.dir=yardSort.dir==='asc'?'desc':'asc';
   else{yardSort={col,dir:'asc'};}
-  renderYard();
+  if(_sortYardRaf)cancelAnimationFrame(_sortYardRaf);
+  _sortYardRaf=requestAnimationFrame(()=>{renderYard();_sortYardRaf=null;});
 }
 
 function renderYard(){
@@ -1975,9 +1986,37 @@ function renderYard(){
   selectedLoad.forEach(id=>{if(!inYardIds.has(id))selectedLoad.delete(id)});
   inYard=applySortEntries(inYard,yardSort);
   const clearSelBtn=selectedLoad.size>0?`<button class="btn" onclick="selectedLoad=new Set();renderYard()" style="color:var(--danger)">Clear Selection (${selectedLoad.size})</button>`:'';
-  document.getElementById('tab-yard').innerHTML=
-    `<div class="filter-bar"><button id="bulk-load-btn" class="btn btn-primary" onclick="openBulkLoadModal()">Mark Loaded (${selectedLoad.size})</button>${clearSelBtn}</div>`+
-    yardTableWrap(inYard.map(e=>yardRow(e)).join(''));
+  const tab=document.getElementById('tab-yard');
+  // Update filter bar buttons
+  const fb=tab.querySelector('.filter-bar');
+  if(fb){
+    const blb=fb.querySelector('#bulk-load-btn');
+    if(blb)blb.textContent=`Mark Loaded (${selectedLoad.size})`;
+    // Update clear-sel button
+    let csb=fb.querySelector('.clear-sel-btn');
+    if(selectedLoad.size>0){
+      if(!csb){csb=document.createElement('button');csb.className='btn clear-sel-btn';csb.style.color='var(--danger)';csb.onclick=()=>{selectedLoad=new Set();renderYard();};fb.appendChild(csb);}
+      csb.textContent=`Clear Selection (${selectedLoad.size})`;
+    }else if(csb){csb.remove();}
+  }
+  const existingTbody=tab.querySelector('tbody');
+  if(existingTbody){
+    // Fast path: update sort arrows and tbody only
+    const s=yardSort;
+    tab.querySelectorAll('thead th[data-sortcol]').forEach(th=>{
+      const col=th.dataset.sortcol;
+      const active=s.col===col;
+      th.style.color=active?'var(--primary)':'var(--text2)';
+      const sp=th.querySelector('span');
+      if(sp)sp.textContent=active?(s.dir==='asc'?'▲':'▼'):'⇅';
+    });
+    existingTbody.innerHTML=inYard.length?inYard.map(e=>yardRow(e)).join(''):'<tr><td colspan="7" class="empty">No records found.</td></tr>';
+  }else{
+    // First render
+    tab.innerHTML=
+      `<div class="filter-bar"><button id="bulk-load-btn" class="btn btn-primary" onclick="openBulkLoadModal()">Mark Loaded (${selectedLoad.size})</button>${clearSelBtn}</div>`+
+      yardTableWrap(inYard.map(e=>yardRow(e)).join(''));
+  }
 }
 
 function renderAll(){
@@ -2011,7 +2050,30 @@ function renderAllTable(){
   if(inv==='1')data=data.filter(e=>e.invoiced);
   if(cl)data=data.filter(e=>e.clientId===cl);
   data=applySortEntries(data,allSort);
-  document.getElementById('all-table').innerHTML=tableWrap(data.map(e=>entryRow(e)).join(''),null,data.map(e=>e.id));
+  const container=document.getElementById('all-table');
+  const existingTbody=container.querySelector('tbody');
+  if(existingTbody){
+    // Fast path: table already exists — only update tbody and sort arrows in thead
+    const visibleIds=data.map(e=>e.id);
+    const allChecked=visibleIds.length>0&&visibleIds.every(id=>selectedInvoices.has(id));
+    const tmpKey='_tblIds_'+Math.random().toString(36).slice(2);
+    window[tmpKey]=visibleIds;
+    const cb=container.querySelector('thead input[type=checkbox]');
+    if(cb){cb.checked=allChecked;cb.setAttribute('onchange',`toggleSelectAllInvoice(this.checked,window['${tmpKey}'])`);}
+    // Update sort arrow highlights in thead
+    const s=allSort;
+    container.querySelectorAll('thead th[data-sortcol]').forEach(th=>{
+      const col=th.dataset.sortcol;
+      const active=s.col===col;
+      th.style.color=active?'var(--primary)':'var(--text2)';
+      const sp=th.querySelector('span');
+      if(sp)sp.textContent=active?(s.dir==='asc'?'▲':'▼'):'⇅';
+    });
+    existingTbody.innerHTML=data.length?data.map(e=>entryRow(e)).join(''):'<tr><td colspan="10" class="empty">No records found.</td></tr>';
+  }else{
+    // First render — build full table
+    container.innerHTML=tableWrap(data.map(e=>entryRow(e)).join(''),null,data.map(e=>e.id));
+  }
 }
 
 function renderPending(){
@@ -2281,7 +2343,8 @@ function renderRates(){
   document.getElementById('tab-rates').innerHTML=`
     <div style="font-size:15px;font-weight:500;margin-bottom:1rem">Storage rate</div>
     <table style="max-width:360px;margin-bottom:1.25rem"><thead><tr><th>Period</th><th>Rate per day</th></tr></thead><tbody>
-      <tr><td>Every day in yard</td><td>RO ${STORAGE_RATE.toFixed(2)}</td></tr>
+      <tr><td>Days 1–${STORAGE_TIER_BREAK} in yard</td><td>RO ${STORAGE_RATE_TIER1.toFixed(2)}</td></tr>
+      <tr><td>Day ${STORAGE_TIER_BREAK+1}+ in yard</td><td>RO ${STORAGE_RATE_TIER2.toFixed(2)}</td></tr>
       <tr><td>Same-day gate in &amp; gate out</td><td>RO 0.00 (no charge)</td></tr>
     </tbody></table>
     <div style="height:0.5px;background:var(--border);margin:1rem 0"></div>
