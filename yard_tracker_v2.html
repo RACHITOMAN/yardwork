@@ -1632,7 +1632,8 @@ async function exportBillingSheet(cid){
   const gouts=ordered.map(r=>parseD(r.gout)).filter(Boolean).sort((a,b)=>a-b);
   const MONN=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
   const fmtD=d=>d?`${String(d.getUTCDate()).padStart(2,'0')} ${MONN[d.getUTCMonth()]} ${d.getUTCFullYear()}`:'';
-  const storageRate=STORAGE_RATE||3;
+  // Tiered storage: RO 3/day for days 1-10, RO 5/day from day 11+
+  // No simple Excel formula can express this, so use pre-computed values
 
   const wb=new ExcelJS.Workbook();
   wb.creator='Yard Tracker';
@@ -1670,7 +1671,7 @@ async function exportBillingSheet(cid){
     const gd=parseD(r.gin);row.getCell(3).value=gd;row.getCell(3).numFmt=DATE;
     const god=parseD(r.gout);row.getCell(4).value=god;row.getCell(4).numFmt=DATE;
     row.getCell(5).value=r.days;
-    row.getCell(6).value={formula:`E${n}*${storageRate}`,result:r.storage};row.getCell(6).numFmt=MONEY;
+    row.getCell(6).value=r.storage;row.getCell(6).numFmt=MONEY;
     row.getCell(7).value=r.op;row.getCell(7).numFmt=MONEY;
     row.getCell(8).value={formula:`F${n}+G${n}`,result:r.total};row.getCell(8).numFmt=MONEY;
     row.getCell(9).value=r.remarks||null;
@@ -1876,6 +1877,8 @@ function yardRow(e){
 // Sort state for main tables
 let allSort={col:'unloadDate',dir:'desc'};
 let yardSort={col:'unloadDate',dir:'asc'};
+let pendingSort={col:'unloadDate',dir:'asc'};
+let invoicedSort={col:'unloadDate',dir:'desc'};
 
 function thSort(state,col,label,opts={}){
   const active=state.col===col;
@@ -1895,19 +1898,19 @@ function toggleSelectAllInvoice(checked,visibleIds){
   });
 }
 
-function tableWrap(rows,tfoot,visibleIds){
-  const s=allSort;
+function tableWrap(rows,tfoot,visibleIds,sortFn){
+  sortFn=sortFn||'sortAll';
+  const s=sortFn==='sortPending'?pendingSort:sortFn==='sortInvoiced'?invoicedSort:allSort;
   const allChecked=visibleIds&&visibleIds.length>0&&visibleIds.every(id=>selectedInvoices.has(id));
-  // Store ids on a temp window variable to avoid inline JSON quoting issues
   const tmpKey='_tblIds_'+Math.random().toString(36).slice(2);
   window[tmpKey]=visibleIds||[];
   return`<div class="overflow-x"><table>
     <thead><tr>
       <th style="width:40px"><input type="checkbox" title="Select all" ${allChecked?'checked':''} onchange="toggleSelectAllInvoice(this.checked,window['${tmpKey}'])"></th>
-      ${thSort(s,'containerNo','Container no.',{fn:'sortAll'})}
-      ${thSort(s,'clientId','Client',{fn:'sortAll'})}
-      ${thSort(s,'unloadDate','Gate In',{fn:'sortAll'})}
-      ${thSort(s,'loadDate','Gate Out',{fn:'sortAll'})}
+      ${thSort(s,'containerNo','Container no.',{fn:sortFn})}
+      ${thSort(s,'clientId','Client',{fn:sortFn})}
+      ${thSort(s,'unloadDate','Gate In',{fn:sortFn})}
+      ${thSort(s,'loadDate','Gate Out',{fn:sortFn})}
       <th style="text-align:center">Days</th>
       <th>Status</th>
       <th>By</th>
@@ -1977,6 +1980,20 @@ function sortYard(col){
   else{yardSort={col,dir:'asc'};}
   if(_sortYardRaf)cancelAnimationFrame(_sortYardRaf);
   _sortYardRaf=requestAnimationFrame(()=>{renderYard();_sortYardRaf=null;});
+}
+let _sortPendingRaf=null;
+function sortPending(col){
+  if(pendingSort.col===col)pendingSort.dir=pendingSort.dir==='asc'?'desc':'asc';
+  else{pendingSort={col,dir:'asc'};}
+  if(_sortPendingRaf)cancelAnimationFrame(_sortPendingRaf);
+  _sortPendingRaf=requestAnimationFrame(()=>{renderPendingFiltered();_sortPendingRaf=null;});
+}
+let _sortInvoicedRaf=null;
+function sortInvoiced(col){
+  if(invoicedSort.col===col)invoicedSort.dir=invoicedSort.dir==='asc'?'desc':'asc';
+  else{invoicedSort={col,dir:'asc'};}
+  if(_sortInvoicedRaf)cancelAnimationFrame(_sortInvoicedRaf);
+  _sortInvoicedRaf=requestAnimationFrame(()=>{renderInvoicedTable();_sortInvoicedRaf=null;});
 }
 
 function renderYard(){
@@ -2092,10 +2109,23 @@ function renderPendingFiltered(){
   const cl=document.getElementById('f-pend-cl')?.value||'';
   let data=filterByCl(DB.filter(e=>!e.deleted&&!e.invoiced&&(e.op==='cross'||(e.op==='unload'&&e.loaded))));
   if(cl)data=data.filter(e=>e.clientId===cl);
-  data.sort((a,b)=>(a.unloadDate||'').localeCompare(b.unloadDate||''));
+  data=applySortEntries(data,pendingSort);
   const total=data.reduce((s,e)=>s+calcTotal(e).total,0);
   const tfoot=data.length?`<tfoot><tr class="tfoot-row"><td colspan="7">Pending total</td><td>RO ${total.toFixed(2)}</td><td></td></tr></tfoot>`:'';
-  document.getElementById('pending-table').innerHTML=tableWrap(data.map(e=>entryRow(e)).join(''),tfoot,data.map(e=>e.id));
+  const container=document.getElementById('pending-table');
+  const existingTbody=container.querySelector('tbody');
+  if(existingTbody){
+    const s=pendingSort;
+    container.querySelectorAll('thead th[data-sortcol]').forEach(th=>{
+      const col=th.dataset.sortcol;const active=s.col===col;
+      th.style.color=active?'var(--primary)':'var(--text2)';
+      const sp=th.querySelector('span');if(sp)sp.textContent=active?(s.dir==='asc'?'▲':'▼'):'⇅';
+    });
+    existingTbody.innerHTML=data.length?data.map(e=>entryRow(e)).join(''):'<tr><td colspan="10" class="empty">No records found.</td></tr>';
+    const tf=container.querySelector('tfoot');if(tf)tf.outerHTML=tfoot||'';
+  }else{
+    container.innerHTML=tableWrap(data.map(e=>entryRow(e)).join(''),tfoot,data.map(e=>e.id),'sortPending');
+  }
 }
 
 function renderInvoiced(){
@@ -2112,10 +2142,23 @@ function renderInvoicedTable(){
   let data=filterByCl(DB.filter(e=>!e.deleted&&e.invoiced));
   if(pf==='paid')data=data.filter(e=>e.paidDate);
   if(pf==='unpaid')data=data.filter(e=>!e.paidDate);
-  data.sort((a,b)=>(b.invoiceNo||'').localeCompare(a.invoiceNo||''));
+  data=applySortEntries(data,invoicedSort);
   const total=data.reduce((s,e)=>s+calcTotal(e).total,0);
   const tfoot=data.length?`<tfoot><tr class="tfoot-row"><td colspan="7">Total invoiced</td><td>RO ${total.toFixed(2)}</td><td></td></tr></tfoot>`:'';
-  document.getElementById('invoiced-table').innerHTML=tableWrap(data.map(e=>entryRow(e)).join(''),tfoot,data.map(e=>e.id));
+  const container=document.getElementById('invoiced-table');
+  const existingTbody=container.querySelector('tbody');
+  if(existingTbody){
+    const s=invoicedSort;
+    container.querySelectorAll('thead th[data-sortcol]').forEach(th=>{
+      const col=th.dataset.sortcol;const active=s.col===col;
+      th.style.color=active?'var(--primary)':'var(--text2)';
+      const sp=th.querySelector('span');if(sp)sp.textContent=active?(s.dir==='asc'?'▲':'▼'):'⇅';
+    });
+    existingTbody.innerHTML=data.length?data.map(e=>entryRow(e)).join(''):'<tr><td colspan="10" class="empty">No records found.</td></tr>';
+    const tf=container.querySelector('tfoot');if(tf)tf.outerHTML=tfoot||'';
+  }else{
+    container.innerHTML=tableWrap(data.map(e=>entryRow(e)).join(''),tfoot,data.map(e=>e.id),'sortInvoiced');
+  }
 }
 
 function renderPayments(){
@@ -2285,19 +2328,20 @@ function renderClientDetail(cid,tab){
   }else if(tab==='completed'){
     bodyHtml=`<div style="margin-bottom:.75rem;display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-bulk btn-sm" onclick="exportClientCompletedExcel('${cid}')">📊 Export Excel</button></div>`+(completedRows.length?portalTableWrap(completedRows.map(e=>entryRowPortal(e)).join('')):'<div class="empty">No completed containers.</div>');
   }else if(tab==='alltx'){
-    const total=allRows.reduce((s,e)=>s+calcTotal(e).total,0);
-    const tfoot=allRows.length?`<tfoot><tr class="tfoot-row"><td colspan="7">Total</td><td>RO ${total.toFixed(2)}</td><td></td></tr></tfoot>`:'';
-    bodyHtml=`<div style="margin-bottom:.75rem"><button class="btn btn-primary btn-sm" onclick="bulkInvoiceSelected()">Assign Invoice to Selected</button></div>`+tableWrap(allRows.map(e=>entryRow(e)).join(''),tfoot,allRows.map(e=>e.id));
-  }else if(tab==='pending'){
-    const sorted=[...pendingRows].sort((a,b)=>(a.unloadDate||'').localeCompare(b.unloadDate||''));
+    const sorted=applySortEntries(allRows,allSort);
     const total=sorted.reduce((s,e)=>s+calcTotal(e).total,0);
     const tfoot=sorted.length?`<tfoot><tr class="tfoot-row"><td colspan="7">Total</td><td>RO ${total.toFixed(2)}</td><td></td></tr></tfoot>`:'';
-    bodyHtml=`<div style="margin-bottom:.75rem;display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-primary btn-sm" onclick="bulkInvoiceSelected()">Assign Invoice</button><button class="btn btn-bulk btn-sm" onclick="exportClientBillingExcel('${cid}')">📊 Billing XLS</button></div>`+(sorted.length?tableWrap(sorted.map(e=>entryRow(e)).join(''),tfoot,sorted.map(e=>e.id)):'<div class="empty">No containers pending invoice.</div>');
+    bodyHtml=`<div style="margin-bottom:.75rem"><button class="btn btn-primary btn-sm" onclick="bulkInvoiceSelected()">Assign Invoice to Selected</button></div>`+tableWrap(sorted.map(e=>entryRow(e)).join(''),tfoot,sorted.map(e=>e.id),'sortAll');
+  }else if(tab==='pending'){
+    const sorted=applySortEntries([...pendingRows],pendingSort);
+    const total=sorted.reduce((s,e)=>s+calcTotal(e).total,0);
+    const tfoot=sorted.length?`<tfoot><tr class="tfoot-row"><td colspan="7">Total</td><td>RO ${total.toFixed(2)}</td><td></td></tr></tfoot>`:'';
+    bodyHtml=`<div style="margin-bottom:.75rem;display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-primary btn-sm" onclick="bulkInvoiceSelected()">Assign Invoice</button><button class="btn btn-bulk btn-sm" onclick="exportClientBillingExcel('${cid}')">📊 Billing XLS</button></div>`+(sorted.length?tableWrap(sorted.map(e=>entryRow(e)).join(''),tfoot,sorted.map(e=>e.id),'sortPending'):'<div class="empty">No containers pending invoice.</div>');
   }else if(tab==='invoiced'){
-    const sorted=[...invoicedRows].sort((a,b)=>(b.invoiceNo||'').localeCompare(a.invoiceNo||''));
+    const sorted=applySortEntries([...invoicedRows],invoicedSort);
     const total=sorted.reduce((s,e)=>s+calcTotal(e).total,0);
     const tfoot=sorted.length?`<tfoot><tr class="tfoot-row"><td colspan="7">Total invoiced</td><td>RO ${total.toFixed(2)}</td><td></td></tr></tfoot>`:'';
-    bodyHtml=`<div style="margin-bottom:.75rem;display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-primary btn-sm mark-paid-count-btn" onclick="bulkMarkPaid()">Mark Paid (${selectedInvoices.size})</button><button class="btn btn-bulk btn-sm" onclick="bulkUnmarkPaid()">Unmark Paid</button><button class="btn btn-bulk btn-sm" onclick="bulkUnmarkInvoice()">Unmark Invoice</button></div>`+(sorted.length?tableWrap(sorted.map(e=>entryRow(e)).join(''),tfoot,sorted.map(e=>e.id)):'<div class="empty">No invoiced containers.</div>');
+    bodyHtml=`<div style="margin-bottom:.75rem;display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-primary btn-sm mark-paid-count-btn" onclick="bulkMarkPaid()">Mark Paid (${selectedInvoices.size})</button><button class="btn btn-bulk btn-sm" onclick="bulkUnmarkPaid()">Unmark Paid</button><button class="btn btn-bulk btn-sm" onclick="bulkUnmarkInvoice()">Unmark Invoice</button></div>`+(sorted.length?tableWrap(sorted.map(e=>entryRow(e)).join(''),tfoot,sorted.map(e=>e.id),'sortInvoiced'):'<div class="empty">No invoiced containers.</div>');
   }else if(tab==='ppay'){
     const groupArr=Object.entries(unpaidInvGroups).map(([inv,entries])=>({inv,entries,total:entries.reduce((s,e)=>s+calcTotal(e).total,0)})).sort((a,b)=>String(b.inv).localeCompare(String(a.inv)));
     const grandTotal=groupArr.reduce((s,g)=>s+g.total,0);
@@ -2356,7 +2400,7 @@ function renderRates(){
       <tr><td>Cross-loading</td><td>RO ${OP_CROSS.toFixed(2)}</td></tr>
     </tbody></table>
     <div style="height:0.5px;background:var(--border);margin:1rem 0"></div>
-    <div style="font-size:12px;color:var(--text2)">Storage accrues per calendar day from unload to load date (minimum 1 day when dates differ). Cross-loading containers accrue no storage charge.</div>`;
+    <div style="font-size:12px;color:var(--text2)">Storage accrues per calendar day from unload to load date (minimum 1 day when dates differ). First ${STORAGE_TIER_BREAK} days at RO ${STORAGE_RATE_TIER1}/day, day ${STORAGE_TIER_BREAK+1}+ at RO ${STORAGE_RATE_TIER2}/day. Cross-loading containers accrue no storage charge.</div>`;
 }
 
 function switchTab(tab,el){
