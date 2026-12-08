@@ -935,7 +935,12 @@ function parseExcelDate(v){
   if(!v)return null;
   if(v instanceof Date){
     if(isNaN(v.getTime()))return null;
-    return v.toISOString().slice(0,10);
+    // Use local date components (not toISOString which is UTC) to avoid off-by-one
+    // in timezones ahead of UTC (e.g. UTC+4: local midnight = UTC 20:00 prev day)
+    const y=v.getFullYear();
+    const m=String(v.getMonth()+1).padStart(2,'0');
+    const d=String(v.getDate()).padStart(2,'0');
+    return`${y}-${m}-${d}`;
   }
   const s=String(v).trim();
   // DD.MM.YYYY or DD/MM/YYYY
@@ -948,7 +953,8 @@ function parseExcelDate(v){
     const n=Number(v);
     if(n>40000&&n<60000){
       const d=new Date(Math.round((n-25569)*86400*1000));
-      return d.toISOString().slice(0,10);
+      const dy=d.getUTCFullYear(),dm=String(d.getUTCMonth()+1).padStart(2,'0'),dd=String(d.getUTCDate()).padStart(2,'0');
+      return`${dy}-${dm}-${dd}`;
     }
   }
   return null;
