@@ -411,13 +411,21 @@ function rowToEntry(r){
 function rowToClient(r){return{id:r.id,name:r.name,deleted:r.deleted||false}}
 
 async function loadData(){
-  const[txRes,clRes]=await Promise.all([
-    sb.from('transactions').select('*').eq('deleted',false).order('created_at',{ascending:false}),
-    sb.from('clients').select('*').eq('deleted',false).order('name')
-  ]);
-  if(txRes.error)throw txRes.error;
+  // Fetch ALL transactions in pages of 1000 (Supabase default limit)
+  let allTx=[], page=0, pageSize=1000, done=false;
+  while(!done){
+    const{data,error}=await sb.from('transactions').select('*')
+      .eq('deleted',false)
+      .order('created_at',{ascending:false})
+      .range(page*pageSize,(page+1)*pageSize-1);
+    if(error)throw error;
+    if(data&&data.length>0)allTx=allTx.concat(data);
+    if(!data||data.length<pageSize)done=true;
+    page++;
+  }
+  const clRes=await sb.from('clients').select('*').eq('deleted',false).order('name');
   if(clRes.error)throw clRes.error;
-  DB=(txRes.data||[]).map(rowToEntry);
+  DB=allTx.map(rowToEntry);
   CLIENTS=(clRes.data||[]).map(rowToClient);
 }
 
